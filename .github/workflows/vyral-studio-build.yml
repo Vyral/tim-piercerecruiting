@@ -1,0 +1,102 @@
+# Vyral Studio build: builds this Jekyll site on every push and keeps the output for 3 days.
+# Added by Vyral Studio. Safe to leave in place alongside CloudCannon (it does not deploy anything yet).
+name: Vyral Studio build
+# Shown in GitHub's Actions list, e.g. "jane-smith-consumer · Set up client details for Jane Smith"
+run-name: ${{ github.event.repository.name }} · ${{ github.event_name == 'workflow_dispatch' && 'Build started from Vyral Studio' || github.event.head_commit.message }}
+
+on:
+  push:
+    branches: [master, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vyral-studio-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      JEKYLL_ENV: production
+    steps:
+      - name: Get the site files
+        uses: actions/checkout@v7
+
+      # GitHub's runners only carry the newest patch of each Ruby series, so 3.3.10 in .ruby-version
+      # becomes the newest 3.3.x here. CloudCannon still reads .ruby-version as it is.
+      - name: Pick the Ruby series
+        id: ruby
+        run: |
+          v=$(cat .ruby-version 2>/dev/null | tr -d ' \r\n' | sed -E 's/^ruby-//')
+          [ -n "$v" ] || v=3.3
+          echo "version=$(echo "$v" | cut -d. -f1,2)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ steps.ruby.outputs.version }}
+
+      - name: Reuse gems from earlier builds
+        uses: actions/cache@v6
+        with:
+          path: vendor/bundle
+          key: gems-${{ runner.os }}-ruby${{ steps.ruby.outputs.version }}-${{ hashFiles('Gemfile.lock') }}
+
+      # 1. The site's own gems. Older sites have a Gemfile.lock made on a Mac only (e.g. x86_64-darwin-22);
+      #    Linux is added to it for this build only.
+      - name: Install the site's gems
+        id: own_gems
+        continue-on-error: true
+        run: |
+          bundle config set --local path vendor/bundle
+          if [ -f Gemfile.lock ] && ! grep -q '^  x86_64-linux' Gemfile.lock; then
+            echo "Gemfile.lock has no Linux platform; adding it for this build only."
+            bundle lock --add-platform x86_64-linux
+          fi
+          bundle install --jobs 4 --retry 2
+          # Ruby 3 no longer ships webrick; older sites' gems (jekyll-admin) need it. Without it, use Vyral-template's gems.
+          if grep -q 'jekyll-admin' Gemfile.lock 2>/dev/null; then bundle exec ruby -e 'require "webrick"'; fi
+
+      # 2. If those old gem versions can't be installed here (e.g. commonmarker 0.23.9 from github-pages 228),
+      #    build with Vyral-template's Gemfile + Gemfile.lock on Ruby 3.3 instead: the same fix that works on
+      #    CloudCannon. Nothing is committed back to the repo.
+      - name: Use Ruby 3.3 for Vyral-template's gems
+        if: steps.own_gems.outcome == 'failure'
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Install Vyral-template's gems instead
+        if: steps.own_gems.outcome == 'failure'
+        run: |
+          echo "::warning title=Built with Vyral-template gems::This site's own gem versions could not be installed (they are older than Vyral-template's). This build uses Vyral-template's Gemfile and Gemfile.lock on Ruby 3.3 instead. The repo was not changed."
+          curl -fsSL https://raw.githubusercontent.com/Vyral/Vyral-template/master/Gemfile -o Gemfile
+          curl -fsSL https://raw.githubusercontent.com/Vyral/Vyral-template/master/Gemfile.lock -o Gemfile.lock
+          # Plugins this site's _config.yml uses that Vyral-template doesn't have (e.g. jekyll-paginate-v2): add them for this build.
+          for p in $(ruby -ryaml -e 'c = (YAML.respond_to?(:unsafe_load_file) ? YAML.unsafe_load_file("_config.yml") : YAML.load_file("_config.yml")) || {}; puts Array(c["plugins"] || c["gems"]).join(" ")'); do
+            grep -q "gem ['\"]$p['\"]" Gemfile || { echo "Adding $p for this build"; echo "gem '$p'" >> Gemfile; }
+          done
+          bundle config set --local path vendor/bundle
+          bundle install --jobs 4 --retry 2
+
+      # The gems live in vendor/bundle inside the site folder; keep Jekyll out of it without editing _config.yml.
+      - name: Build with Jekyll
+        run: |
+          ruby -ryaml -e 'c = (YAML.respond_to?(:unsafe_load_file) ? YAML.unsafe_load_file("_config.yml") : YAML.load_file("_config.yml")) || {}; ex = Array(c["exclude"]) | ["vendor", ".bundle", ".github"]; File.write(ARGV[0], { "exclude" => ex }.to_yaml)' "$RUNNER_TEMP/vyral-studio.yml"
+          bundle exec jekyll build --config "_config.yml,$RUNNER_TEMP/vyral-studio.yml"
+
+      - name: Check the output
+        run: |
+          test -f _site/index.html || { echo "::error::_site/index.html was not built"; exit 1; }
+          echo "Pages: $(find _site -name '*.html' | wc -l)  Files: $(find _site -type f | wc -l)  Size: $(du -sh _site | cut -f1)"
+
+      - name: Keep the built site
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-build-${{ github.run_number }}
+          path: _site
+          retention-days: 3
